@@ -22,6 +22,9 @@ public sealed class SqlServerBulkUpdateOptions : ISqlServerMergeOperationOptions
    public List<SqlServerTableHintLimited> MergeTableHints { get; }
 
    /// <inheritdoc />
+   public bool UseOutputInto { get; set; }
+
+   /// <inheritdoc />
    public SqlServerBulkOperationTempTableOptions TempTableOptions { get; }
 
    /// <inheritdoc />
@@ -67,6 +70,7 @@ public sealed class SqlServerBulkUpdateOptions : ISqlServerMergeOperationOptions
       {
          TempTableOptions = new SqlServerBulkOperationTempTableOptions(mergeOptions.TempTableOptions);
          MergeTableHints = mergeOptions.MergeTableHints.ToList();
+         UseOutputInto = mergeOptions.UseOutputInto;
       }
       else
       {

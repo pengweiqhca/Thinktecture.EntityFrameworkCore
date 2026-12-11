@@ -600,7 +600,7 @@ public sealed partial class SqlServerBulkOperationExecutor
          var storeObject = StoreObjectIdentifier.Create(entityType, StoreObjectType.Table)
                            ?? throw new Exception($"Could not create StoreObjectIdentifier for table '{entityType.Name}'.");
 
-         if (output is not null)
+         if (output is not null && output.Declaration.Length != 0)
             sb.AppendLine(output.Declaration);
 
          sb.Append("MERGE INTO ")
@@ -714,7 +714,7 @@ public sealed partial class SqlServerBulkOperationExecutor
 
          sb.Append(_sqlGenerationHelper.StatementTerminator);
 
-         if (output is not null)
+         if (output is not null && output.Select.Length != 0)
             sb.AppendLine().Append(output.Select);
 
          return sb.ToString();

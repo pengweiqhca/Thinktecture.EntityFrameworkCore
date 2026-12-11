@@ -11,16 +11,18 @@ namespace Thinktecture.EntityFrameworkCore.BulkOperations;
 /// <summary>
 /// The parts of the SQL batch that return the <c>OUTPUT</c> rows of a <c>MERGE</c> statement.
 /// </summary>
-/// <param name="Declaration">Declares the table variable that receives the rows; precedes the <c>MERGE</c> statement.</param>
-/// <param name="OutputClause">The <c>OUTPUT ... INTO</c> clause; ends the <c>MERGE</c> statement.</param>
-/// <param name="Select">Selects the rows of the table variable; follows the <c>MERGE</c> statement.</param>
+/// <param name="Declaration">Declares the table variable that receives the rows, or is empty for direct output.</param>
+/// <param name="OutputClause">The <c>OUTPUT</c> clause; ends the <c>MERGE</c> statement.</param>
+/// <param name="Select">Selects the rows of the table variable, or is empty for direct output.</param>
+/// <param name="RowNumberColumnName">The row-number staging column, or <c>null</c> when the projection does not select it.</param>
 internal sealed record SqlServerMergeOutputSql(string Declaration, string OutputClause, string Select, string? RowNumberColumnName);
 
 /// <summary>
 /// Translates the projection of a <c>MERGE</c> result to an <c>OUTPUT</c> clause and materializes the returned rows.
 /// </summary>
 /// <remarks>
-/// The rows are written into a table variable first (<c>OUTPUT ... INTO</c>), because SQL Server rejects <c>OUTPUT</c> without <c>INTO</c> if the target table has enabled triggers.
+/// By default the rows are returned directly. If <c>UseOutputInto</c> is enabled, they are written into a table variable first
+/// because SQL Server rejects direct <c>OUTPUT</c> if the target table has enabled triggers.
 /// The columns of the table variable are the action, the columns of <c>inserted</c> and the columns of <c>deleted</c>, in this order.
 /// </remarks>
 internal sealed class SqlServerMergeOutputPlan<T, TResult>
@@ -57,7 +59,8 @@ internal sealed class SqlServerMergeOutputPlan<T, TResult>
       IEntityType entityType,
       ISqlGenerationHelper sqlGenerationHelper,
       Expression<Func<SqlServerMergeOutput<T>, TResult>> output,
-      string rowNumberColumnName)
+      string rowNumberColumnName,
+      bool useOutputInto)
    {
       var storeObject = StoreObjectIdentifier.Create(entityType, StoreObjectType.Table)
                         ?? throw new InvalidOperationException($"Could not create StoreObjectIdentifier for table '{entityType.Name}'.");
@@ -69,7 +72,7 @@ internal sealed class SqlServerMergeOutputPlan<T, TResult>
       var deleted = collector.UsesDeleted ? BulkOperationOutputMapper<T>.Create(entityType, storeObject, collector.AllDeleted, collector.DeletedMembers) : null;
       var usedRowNumberColumnName = collector.UsesRowNumber ? rowNumberColumnName : null;
 
-      return new SqlServerMergeOutputPlan<T, TResult>(inserted, deleted, usedRowNumberColumnName, output.Compile(), CreateSql(sqlGenerationHelper, inserted, deleted, usedRowNumberColumnName));
+      return new SqlServerMergeOutputPlan<T, TResult>(inserted, deleted, usedRowNumberColumnName, output.Compile(), CreateSql(sqlGenerationHelper, inserted, deleted, usedRowNumberColumnName, useOutputInto));
    }
 
    public async Task<List<TResult>> ReadAsync(DbDataReader reader, CancellationToken cancellationToken)
@@ -109,7 +112,8 @@ internal sealed class SqlServerMergeOutputPlan<T, TResult>
       ISqlGenerationHelper sqlGenerationHelper,
       BulkOperationOutputMapper<T>? inserted,
       BulkOperationOutputMapper<T>? deleted,
-      string? rowNumberColumnName)
+      string? rowNumberColumnName,
+      bool useOutputInto)
    {
       var action = sqlGenerationHelper.DelimitIdentifier(_ACTION_COLUMN);
 
@@ -146,10 +150,13 @@ internal sealed class SqlServerMergeOutputPlan<T, TResult>
          }
       }
 
-      return new SqlServerMergeOutputSql(
-         declaration.Append(");").ToString(),
-         output.Append(" INTO ").Append(_TABLE_VARIABLE).Append(" (").Append(into).Append(')').ToString(),
-         select.Append(" FROM ").Append(_TABLE_VARIABLE).Append(';').ToString(), rowNumberColumnName);
+      return useOutputInto
+                ? new SqlServerMergeOutputSql(
+                   declaration.Append(");").ToString(),
+                   output.Append(" INTO ").Append(_TABLE_VARIABLE).Append(" (").Append(into).Append(')').ToString(),
+                   select.Append(" FROM ").Append(_TABLE_VARIABLE).Append(';').ToString(),
+                   rowNumberColumnName)
+                : new SqlServerMergeOutputSql(String.Empty, output.ToString(), String.Empty, rowNumberColumnName);
    }
 
    // A rowversion/timestamp column cannot receive an explicit value.

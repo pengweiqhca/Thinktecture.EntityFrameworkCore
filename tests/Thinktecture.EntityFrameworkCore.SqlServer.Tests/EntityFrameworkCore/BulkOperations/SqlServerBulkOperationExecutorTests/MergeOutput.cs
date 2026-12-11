@@ -45,7 +45,9 @@ public class MergeOutput : IntegrationTestsBase
       await ActDbContext.BulkInsertOrUpdateAsync(new[] { entity }, new SqlServerBulkInsertOrUpdateOptions(), row => row.Inserted.Id);
 
       var mergeStatement = ExecutedCommands.Should().ContainSingle(command => command.Contains("MERGE INTO", StringComparison.Ordinal)).Subject;
-      mergeStatement.Should().Contain("OUTPUT $action, inserted.[Id] INTO @MergeOutput ([Action], [i1]);")
+      mergeStatement.Should().Contain("OUTPUT $action, inserted.[Id];")
+                    .And.NotContain("DECLARE @MergeOutput")
+                    .And.NotContain(" INTO @MergeOutput")
                     .And.NotContain("deleted.")
                     .And.NotContain("inserted.[Count]");
    }
@@ -71,10 +73,12 @@ public class MergeOutput : IntegrationTestsBase
       try
       {
          var entity = new TestEntity { Id = _NEW_ID, RequiredName = "Name", Count = 3 };
+         var options = new SqlServerBulkInsertOrUpdateOptions { UseOutputInto = true };
 
-         var result = await ActDbContext.BulkInsertOrUpdateAsync(new[] { entity }, new SqlServerBulkInsertOrUpdateOptions(), row => row.Inserted.Id);
+         var result = await ActDbContext.BulkInsertOrUpdateAsync(new[] { entity }, options, row => row.Inserted.Id);
 
          result.Should().Equal(_NEW_ID);
+         ExecutedCommands.Should().Contain(command => command.Contains("OUTPUT $action, inserted.[Id] INTO @MergeOutput ([Action], [i1]);", StringComparison.Ordinal));
       }
       finally
       {
