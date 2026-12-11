@@ -4,6 +4,7 @@ using System.Text;
 using Microsoft.EntityFrameworkCore.Metadata;
 using Microsoft.EntityFrameworkCore.Storage;
 using Thinktecture.EntityFrameworkCore.BulkOperations.Internal;
+using Thinktecture.EntityFrameworkCore.Data;
 
 namespace Thinktecture.EntityFrameworkCore.BulkOperations;
 
@@ -13,7 +14,7 @@ namespace Thinktecture.EntityFrameworkCore.BulkOperations;
 /// <param name="Declaration">Declares the table variable that receives the rows; precedes the <c>MERGE</c> statement.</param>
 /// <param name="OutputClause">The <c>OUTPUT ... INTO</c> clause; ends the <c>MERGE</c> statement.</param>
 /// <param name="Select">Selects the rows of the table variable; follows the <c>MERGE</c> statement.</param>
-internal sealed record SqlServerMergeOutputSql(string Declaration, string OutputClause, string Select);
+internal sealed record SqlServerMergeOutputSql(string Declaration, string OutputClause, string Select, string? RowNumberColumnName);
 
 /// <summary>
 /// Translates the projection of a <c>MERGE</c> result to an <c>OUTPUT</c> clause and materializes the returned rows.
@@ -30,6 +31,7 @@ internal sealed class SqlServerMergeOutputPlan<T, TResult>
 
    private readonly BulkOperationOutputMapper<T>? _inserted;
    private readonly BulkOperationOutputMapper<T>? _deleted;
+   private readonly int _insertedOrdinal;
    private readonly int _deletedOrdinal;
    private readonly Func<SqlServerMergeOutput<T>, TResult> _projection;
 
@@ -38,13 +40,15 @@ internal sealed class SqlServerMergeOutputPlan<T, TResult>
    private SqlServerMergeOutputPlan(
       BulkOperationOutputMapper<T>? inserted,
       BulkOperationOutputMapper<T>? deleted,
+      string? rowNumberColumnName,
       Func<SqlServerMergeOutput<T>, TResult> projection,
       SqlServerMergeOutputSql sql)
    {
       _inserted = inserted;
       _deleted = deleted;
       // The first column is the action.
-      _deletedOrdinal = 1 + (inserted?.Columns.Count ?? 0);
+      _insertedOrdinal = 1 + (rowNumberColumnName is { Length: > 0 } ? 1 : 0);
+      _deletedOrdinal = _insertedOrdinal + (inserted?.Columns.Count ?? 0);
       _projection = projection;
       Sql = sql;
    }
@@ -52,7 +56,8 @@ internal sealed class SqlServerMergeOutputPlan<T, TResult>
    public static SqlServerMergeOutputPlan<T, TResult> Create(
       IEntityType entityType,
       ISqlGenerationHelper sqlGenerationHelper,
-      Expression<Func<SqlServerMergeOutput<T>, TResult>> output)
+      Expression<Func<SqlServerMergeOutput<T>, TResult>> output,
+      string rowNumberColumnName)
    {
       var storeObject = StoreObjectIdentifier.Create(entityType, StoreObjectType.Table)
                         ?? throw new InvalidOperationException($"Could not create StoreObjectIdentifier for table '{entityType.Name}'.");
@@ -62,8 +67,9 @@ internal sealed class SqlServerMergeOutputPlan<T, TResult>
 
       var inserted = collector.UsesInserted ? BulkOperationOutputMapper<T>.Create(entityType, storeObject, collector.AllInserted, collector.InsertedMembers) : null;
       var deleted = collector.UsesDeleted ? BulkOperationOutputMapper<T>.Create(entityType, storeObject, collector.AllDeleted, collector.DeletedMembers) : null;
+      var usedRowNumberColumnName = collector.UsesRowNumber ? rowNumberColumnName : null;
 
-      return new SqlServerMergeOutputPlan<T, TResult>(inserted, deleted, output.Compile(), CreateSql(sqlGenerationHelper, inserted, deleted));
+      return new SqlServerMergeOutputPlan<T, TResult>(inserted, deleted, usedRowNumberColumnName, output.Compile(), CreateSql(sqlGenerationHelper, inserted, deleted, usedRowNumberColumnName));
    }
 
    public async Task<List<TResult>> ReadAsync(DbDataReader reader, CancellationToken cancellationToken)
@@ -74,8 +80,11 @@ internal sealed class SqlServerMergeOutputPlan<T, TResult>
       {
          var row = new SqlServerMergeOutput<T> { Action = ParseAction(reader.GetString(0)) };
 
+         if (Sql.RowNumberColumnName is { Length: > 0 })
+            row.RowNumber = reader.GetInt32(1);
+
          if (_inserted is not null)
-            row.Inserted = _inserted.Read(reader, 1);
+            row.Inserted = _inserted.Read(reader, _insertedOrdinal);
 
          if (_deleted is not null)
             row.Deleted = _deleted.Read(reader, _deletedOrdinal);
@@ -99,7 +108,8 @@ internal sealed class SqlServerMergeOutputPlan<T, TResult>
    private static SqlServerMergeOutputSql CreateSql(
       ISqlGenerationHelper sqlGenerationHelper,
       BulkOperationOutputMapper<T>? inserted,
-      BulkOperationOutputMapper<T>? deleted)
+      BulkOperationOutputMapper<T>? deleted,
+      string? rowNumberColumnName)
    {
       var action = sqlGenerationHelper.DelimitIdentifier(_ACTION_COLUMN);
 
@@ -108,6 +118,17 @@ internal sealed class SqlServerMergeOutputPlan<T, TResult>
       var into = new StringBuilder(action);
       var select = new StringBuilder("SELECT ").Append(action);
       var ordinal = 1;
+
+      if (rowNumberColumnName is { Length: > 0 })
+      {
+         var name = sqlGenerationHelper.DelimitIdentifier("r1");
+         var sourceColumn = sqlGenerationHelper.DelimitIdentifier(rowNumberColumnName);
+
+         declaration.Append(", ").Append(name).Append(" int NOT NULL");
+         output.Append(", s.").Append(sourceColumn);
+         into.Append(", ").Append(name);
+         select.Append(", ").Append(name);
+      }
 
       foreach (var (mapper, prefix, alias) in new[] { (inserted, "inserted.", 'i'), (deleted, "deleted.", 'd') })
       {
@@ -128,7 +149,7 @@ internal sealed class SqlServerMergeOutputPlan<T, TResult>
       return new SqlServerMergeOutputSql(
          declaration.Append(");").ToString(),
          output.Append(" INTO ").Append(_TABLE_VARIABLE).Append(" (").Append(into).Append(')').ToString(),
-         select.Append(" FROM ").Append(_TABLE_VARIABLE).Append(';').ToString());
+         select.Append(" FROM ").Append(_TABLE_VARIABLE).Append(';').ToString(), rowNumberColumnName);
    }
 
    // A rowversion/timestamp column cannot receive an explicit value.
@@ -148,9 +169,16 @@ internal sealed class SqlServerMergeOutputPlan<T, TResult>
       public bool AllDeleted { get; private set; }
       public bool UsesInserted { get; private set; }
       public bool UsesDeleted { get; private set; }
+      public bool UsesRowNumber { get; private set; }
 
       protected override Expression VisitMember(MemberExpression node)
       {
+         if (node.Expression == parameter && node.Member.Name == nameof(SqlServerMergeOutput<T>.RowNumber))
+         {
+            UsesRowNumber = true;
+            return node;
+         }
+
          // output.Inserted.Name
          if (IsSide(node.Expression, out var isInserted))
          {
@@ -187,6 +215,7 @@ internal sealed class SqlServerMergeOutputPlan<T, TResult>
             AllDeleted = true;
             UsesInserted = true;
             UsesDeleted = true;
+            UsesRowNumber = true;
          }
 
          return node;

@@ -10,6 +10,11 @@ public sealed class SqlServerMergeOutput<T>
    where T : class
 {
    /// <summary>
+   /// The zero-based position of the input entity.
+   /// </summary>
+   public int RowNumber { get; internal set; }
+
+   /// <summary>
    /// The action the <c>MERGE</c> statement executed for the row.
    /// </summary>
    public SqlServerMergeAction Action { get; internal set; }

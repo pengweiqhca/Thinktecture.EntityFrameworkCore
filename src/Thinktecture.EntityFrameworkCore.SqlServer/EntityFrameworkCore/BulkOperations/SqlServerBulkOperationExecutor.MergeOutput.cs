@@ -29,7 +29,7 @@ public sealed partial class SqlServerBulkOperationExecutor : IBulkOperationOutpu
       ArgumentNullException.ThrowIfNull(options);
       ArgumentNullException.ThrowIfNull(output);
 
-      var plan = SqlServerMergeOutputPlan<T, TResult>.Create(_ctx.Model.GetEntityTypeOrTempTableEntityType<T>(), _sqlGenerationHelper, output);
+      var plan = SqlServerMergeOutputPlan<T, TResult>.Create(_ctx.Model.GetEntityTypeOrTempTableEntityType<T>(), _sqlGenerationHelper, output, options.TempTableOptions.RowNumberColumnName);
 
       return await BulkInsertOrUpdateAsync(entities, options, plan.Sql, (statement, token) => ExecuteMergeAsync(plan, statement, token), cancellationToken);
    }
@@ -57,7 +57,7 @@ public sealed partial class SqlServerBulkOperationExecutor : IBulkOperationOutpu
       ArgumentNullException.ThrowIfNull(options);
       ArgumentNullException.ThrowIfNull(output);
 
-      var plan = SqlServerMergeOutputPlan<T, TResult>.Create(_ctx.Model.GetEntityTypeOrTempTableEntityType<T>(), _sqlGenerationHelper, output);
+      var plan = SqlServerMergeOutputPlan<T, TResult>.Create(_ctx.Model.GetEntityTypeOrTempTableEntityType<T>(), _sqlGenerationHelper, output, options.TempTableOptions.RowNumberColumnName);
 
       return await BulkUpdateAsync(entities, options, plan.Sql, (statement, token) => ExecuteMergeAsync(plan, statement, token), cancellationToken);
    }
@@ -92,7 +92,6 @@ public sealed partial class SqlServerBulkOperationExecutor : IBulkOperationOutpu
       return BulkUpdateAsync(entities, sqlServerOptions, ToMergeOutput(output), cancellationToken);
    }
 
-   // BulkOperationOutput<T> offers "Inserted" only, which SqlServerMergeOutput<T> offers as well.
    private static Expression<Func<SqlServerMergeOutput<T>, TResult>> ToMergeOutput<T, TResult>(Expression<Func<BulkOperationOutput<T>, TResult>> output)
       where T : class
    {
@@ -109,7 +108,7 @@ public sealed partial class SqlServerBulkOperationExecutor : IBulkOperationOutpu
       protected override Expression VisitMember(MemberExpression node)
       {
          return node.Expression == from
-                   ? Expression.Property(to, nameof(SqlServerMergeOutput<>.Inserted))
+                   ? Expression.Property(to, node.Member.Name)
                    : base.VisitMember(node);
       }
 

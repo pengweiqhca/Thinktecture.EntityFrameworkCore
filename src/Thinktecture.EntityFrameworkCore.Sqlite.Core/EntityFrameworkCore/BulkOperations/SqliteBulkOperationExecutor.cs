@@ -321,7 +321,7 @@ public sealed partial class SqliteBulkOperationExecutor
             // The statement returns no row if a conflicting row is not updated or if the key is not found.
             while (await dataReader.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
-               returning.Read(dataReader);
+               returning.Read(dataReader, reader.RowsRead - 1);
                numberOfAffectedRows++;
             }
          }

@@ -1,5 +1,6 @@
 using System.Data;
 using Microsoft.Data.SqlClient;
+using Thinktecture.EntityFrameworkCore.Data;
 using Thinktecture.EntityFrameworkCore.TempTables;
 
 namespace Thinktecture.EntityFrameworkCore.BulkOperations;
@@ -9,6 +10,8 @@ namespace Thinktecture.EntityFrameworkCore.BulkOperations;
 /// </summary>
 public class SqlServerBulkOperationTempTableOptions
 {
+   private string _rowNumberColumnName = IBulkOperationRowNumberDataReader.DefaultColumnName;
+
    internal SqlServerBulkOperationTempTableOptions(SqlServerBulkOperationTempTableOptions? options = null)
    {
       if (options is null)
@@ -31,6 +34,7 @@ public class SqlServerBulkOperationTempTableOptions
          BatchSize = options.BatchSize;
          EnableStreaming = options.EnableStreaming;
          UseDefaultDatabaseCollation = options.UseDefaultDatabaseCollation;
+         RowNumberColumnName = options.RowNumberColumnName;
       }
    }
 
@@ -93,6 +97,20 @@ public class SqlServerBulkOperationTempTableOptions
    /// Adds "COLLATE database_default" to columns so the collation matches with the one of the user database instead of the master db.
    /// </summary>
    public bool UseDefaultDatabaseCollation { get; set; }
+
+   /// <summary>
+   /// Name of the internal column that carries the zero-based input row number when the output projection selects it.
+   /// Default is <c>__ThinktectureRowNumber</c>.
+   /// </summary>
+   public string RowNumberColumnName
+   {
+      get => _rowNumberColumnName;
+      set
+      {
+         ArgumentException.ThrowIfNullOrWhiteSpace(value);
+         _rowNumberColumnName = value;
+      }
+   }
 
    internal void Populate(SqlServerTempTableBulkInsertOptions options)
    {

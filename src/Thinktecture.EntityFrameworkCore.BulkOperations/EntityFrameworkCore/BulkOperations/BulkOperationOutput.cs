@@ -10,6 +10,11 @@ public sealed class BulkOperationOutput<T>
    where T : class
 {
    /// <summary>
+   /// The zero-based position of the input entity.
+   /// </summary>
+   public int RowNumber { get; internal set; }
+
+   /// <summary>
    /// The row after the operation.
    /// </summary>
    /// <remarks>

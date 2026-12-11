@@ -22,10 +22,16 @@ public sealed class BulkOperationReturningProjection<T, TResult>
    /// </summary>
    public IReadOnlyList<string> ColumnNames { get; }
 
-   private BulkOperationReturningProjection(BulkOperationOutputMapper<T> mapper, Func<BulkOperationOutput<T>, TResult> projection)
+   /// <summary>
+   /// Indication whether the projection reads the input row number.
+   /// </summary>
+   public bool UsesRowNumber { get; }
+
+   private BulkOperationReturningProjection(BulkOperationOutputMapper<T> mapper, Func<BulkOperationOutput<T>, TResult> projection, bool usesRowNumber)
    {
       _mapper = mapper;
       _projection = projection;
+      UsesRowNumber = usesRowNumber;
       ColumnNames = mapper.Columns.Select(static column => column.ColumnName).ToList();
    }
 
@@ -53,7 +59,7 @@ public sealed class BulkOperationReturningProjection<T, TResult>
       if (members.Count == 0 && !collector.All)
          members = [(entityType.FindPrimaryKey()?.Properties[0] ?? entityType.GetProperties().First(property => property.GetColumnName(storeObject) is not null)).Name];
 
-      return new BulkOperationReturningProjection<T, TResult>(BulkOperationOutputMapper<T>.Create(entityType, storeObject, collector.All, members), output.Compile());
+      return new BulkOperationReturningProjection<T, TResult>(BulkOperationOutputMapper<T>.Create(entityType, storeObject, collector.All, members), output.Compile(), collector.UsesRowNumber);
    }
 
    /// <summary>
@@ -65,7 +71,24 @@ public sealed class BulkOperationReturningProjection<T, TResult>
    {
       ArgumentNullException.ThrowIfNull(reader);
 
-      return _projection(new BulkOperationOutput<T> { Inserted = _mapper.Read(reader, 0) });
+      return Read(reader, UsesRowNumber ? reader.GetInt32(_mapper.Columns.Count) : 0);
+   }
+
+   /// <summary>
+   /// Reads the current row of <paramref name="reader"/> with the specified input row number.
+   /// </summary>
+   /// <param name="reader">The reader, positioned on a row.</param>
+   /// <param name="rowNumber">The zero-based position of the input entity.</param>
+   /// <returns>The result of the projection.</returns>
+   public TResult Read(DbDataReader reader, int rowNumber)
+   {
+      ArgumentNullException.ThrowIfNull(reader);
+
+      return _projection(new BulkOperationOutput<T>
+                         {
+                            RowNumber = rowNumber,
+                            Inserted = _mapper.Read(reader, 0)
+                         });
    }
 
    /// <summary>
@@ -93,9 +116,16 @@ public sealed class BulkOperationReturningProjection<T, TResult>
    {
       public HashSet<string> Members { get; } = [];
       public bool All { get; private set; }
+      public bool UsesRowNumber { get; private set; }
 
       protected override Expression VisitMember(MemberExpression node)
       {
+         if (node.Expression == parameter && node.Member.Name == nameof(BulkOperationOutput<T>.RowNumber))
+         {
+            UsesRowNumber = true;
+            return node;
+         }
+
          // output.Inserted.Name
          if (IsInserted(node.Expression))
          {
@@ -117,7 +147,10 @@ public sealed class BulkOperationReturningProjection<T, TResult>
       {
          // The output row is used as a whole, for example passed to a method: load everything.
          if (node == parameter)
+         {
             All = true;
+            UsesRowNumber = true;
+         }
 
          return node;
       }

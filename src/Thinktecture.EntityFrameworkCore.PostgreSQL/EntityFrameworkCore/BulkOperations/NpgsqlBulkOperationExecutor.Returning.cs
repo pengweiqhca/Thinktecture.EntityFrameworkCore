@@ -23,7 +23,12 @@ public sealed partial class NpgsqlBulkOperationExecutor
 
       var projection = BulkOperationReturningProjection<T, TResult>.Create(_ctx.Model.GetEntityTypeOrTempTableEntityType<T>(), output);
 
-      return await BulkInsertOrUpdateAsync(entities, npgsqlOptions, projection.ColumnNames, (statement, token) => ExecuteReaderAsync(projection, statement, token), cancellationToken);
+      return await BulkInsertOrUpdateAsync(entities,
+                                          npgsqlOptions,
+                                          projection.ColumnNames,
+                                          projection.UsesRowNumber ? npgsqlOptions.TempTableOptions.RowNumberColumnName : null,
+                                          (statement, token) => ExecuteReaderAsync(projection, statement, token),
+                                          cancellationToken);
    }
 
    /// <inheritdoc />
@@ -43,7 +48,12 @@ public sealed partial class NpgsqlBulkOperationExecutor
 
       var projection = BulkOperationReturningProjection<T, TResult>.Create(_ctx.Model.GetEntityTypeOrTempTableEntityType<T>(), output);
 
-      return await BulkUpdateAsync(entities, npgsqlOptions, projection.ColumnNames, (statement, token) => ExecuteReaderAsync(projection, statement, token), cancellationToken);
+      return await BulkUpdateAsync(entities,
+                                   npgsqlOptions,
+                                   projection.ColumnNames,
+                                   projection.UsesRowNumber ? npgsqlOptions.TempTableOptions.RowNumberColumnName : null,
+                                   (statement, token) => ExecuteReaderAsync(projection, statement, token),
+                                   cancellationToken);
    }
 
    private Task<List<TResult>> ExecuteReaderAsync<T, TResult>(

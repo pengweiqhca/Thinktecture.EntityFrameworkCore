@@ -101,6 +101,48 @@ public class MergeOutput : IntegrationTestsBase
    }
 
    [Fact]
+   public async Task Should_return_the_input_row_number_of_BulkInsertOrUpdate()
+   {
+      var existingEntity = new TestEntity { Id = _EXISTING_ID, RequiredName = "Old", Count = 1 };
+      ArrangeDbContext.Add(existingEntity);
+      await ArrangeDbContext.SaveChangesAsync();
+
+      var newEntity = new TestEntity { Id = _NEW_ID, RequiredName = "Inserted", Count = 3 };
+      existingEntity.Count = 2;
+
+      var result = await ActDbContext.BulkInsertOrUpdateAsync(
+                      new[] { newEntity, existingEntity },
+                      new SqlServerBulkInsertOrUpdateOptions(),
+                      row => new { row.RowNumber, row.Inserted.Id });
+
+      result.Should().BeEquivalentTo(new[]
+                                     {
+                                        new { RowNumber = 0, Id = _NEW_ID },
+                                        new { RowNumber = 1, Id = _EXISTING_ID }
+                                     });
+   }
+
+   [Fact]
+   public async Task Should_return_the_input_row_number_of_BulkUpdate()
+   {
+      var existingEntity = new TestEntity { Id = _EXISTING_ID, RequiredName = "Old", Count = 1 };
+      ArrangeDbContext.Add(existingEntity);
+      await ArrangeDbContext.SaveChangesAsync();
+
+      var missingEntity = new TestEntity { Id = _NEW_ID, RequiredName = "Missing", Count = 9 };
+      existingEntity.Count = 2;
+      var options = new SqlServerBulkUpdateOptions();
+      options.TempTableOptions.RowNumberColumnName = "__InputOrdinal";
+
+      var result = await ActDbContext.BulkUpdateAsync(
+                      new[] { missingEntity, existingEntity },
+                      options,
+                      row => row.RowNumber);
+
+      result.Should().Equal(1);
+   }
+
+   [Fact]
    public async Task Should_support_the_provider_independent_BulkOperationOutput_for_BulkInsertOrUpdate()
    {
       var existingEntity = new TestEntity { Id = _EXISTING_ID, RequiredName = "Old", Count = 1 };

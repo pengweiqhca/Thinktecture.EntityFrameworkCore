@@ -117,7 +117,8 @@ public sealed partial class NpgsqlBulkOperationExecutor
       IBulkOperationTableNameProvider tableNameProvider,
       NpgsqlBulkInsertOptions options,
       INpgsqlBulkOperationContextFactory bulkOperationContextFactory,
-      CancellationToken cancellationToken = default)
+      CancellationToken cancellationToken = default,
+      string? rowNumberColumnName = null)
    {
       ArgumentNullException.ThrowIfNull(entitiesOrValues);
 
@@ -127,7 +128,7 @@ public sealed partial class NpgsqlBulkOperationExecutor
       var tableName = tableNameProvider.GetValidTableName(entityType);
       var ctx = bulkOperationContextFactory.CreateForBulkInsert(_ctx, entityType, options, properties);
 
-      return await BulkInsertAsync(entitiesOrValues, tableName.Schema, tableName.Name, ctx, options.Freeze, tableNameProvider, cancellationToken);
+      return await BulkInsertAsync(entitiesOrValues, tableName.Schema, tableName.Name, ctx, options.Freeze, tableNameProvider, cancellationToken, rowNumberColumnName);
    }
 
    private async Task<int> BulkInsertAsync<T>(
@@ -137,9 +138,12 @@ public sealed partial class NpgsqlBulkOperationExecutor
       INpgsqlBulkOperationContext ctx,
       bool freeze,
       IBulkOperationTableNameProvider tableNameProvider,
-      CancellationToken cancellationToken)
+      CancellationToken cancellationToken,
+      string? rowNumberColumnName = null)
    {
-      using var reader = ctx.CreateReader(entitiesOrValues);
+      using IEntityDataReader<T> reader = rowNumberColumnName is { Length: > 0 }
+                                             ? new BulkOperationRowNumberDataReader<T>(ctx.CreateReader(entitiesOrValues), rowNumberColumnName)
+                                             : ctx.CreateReader(entitiesOrValues);
 
       var (copySql, columns, npgsqlDbTypes) = BuildCopySql(reader, schema, tableName, freeze);
 
@@ -161,7 +165,7 @@ public sealed partial class NpgsqlBulkOperationExecutor
             {
                await importer.StartRowAsync(cancellationToken).ConfigureAwait(false);
 
-               for (var i = 0; i < reader.Properties.Count; i++)
+               for (var i = 0; i < reader.FieldCount; i++)
                {
                   var value = reader.GetValue(i);
 
@@ -226,7 +230,7 @@ public sealed partial class NpgsqlBulkOperationExecutor
    {
       var sb = _stringBuilderPool.Get();
       var columnsSb = _stringBuilderPool.Get();
-      var npgsqlDbTypes = new NpgsqlDbType?[reader.Properties.Count];
+      var npgsqlDbTypes = new NpgsqlDbType?[reader.FieldCount];
 
       try
       {
@@ -256,6 +260,25 @@ public sealed partial class NpgsqlBulkOperationExecutor
 
             sb.Append(_sqlGenerationHelper.DelimitIdentifier(columnName));
             columnsSb.Append(columnName).Append(' ').Append(columnType);
+         }
+
+         if (reader is IBulkOperationRowNumberDataReader rowNumberReader)
+         {
+            foreach (var property in reader.Properties)
+            {
+               if (String.Equals(property.GetColumnName(property.GetStoreObject()), rowNumberReader.ColumnName, StringComparison.Ordinal))
+                  throw new InvalidOperationException($"The row-number column '{rowNumberReader.ColumnName}' conflicts with an entity column. Configure 'TempTableOptions.RowNumberColumnName' with a different name.");
+            }
+
+            if (reader.Properties.Count != 0)
+            {
+               sb.Append(", ");
+               columnsSb.Append(", ");
+            }
+
+            sb.Append(_sqlGenerationHelper.DelimitIdentifier(rowNumberReader.ColumnName));
+            columnsSb.Append(rowNumberReader.ColumnName).Append(" integer");
+            npgsqlDbTypes[^1] = NpgsqlDbType.Integer;
          }
 
          sb.Append(freeze ? ") FROM STDIN (FORMAT BINARY, FREEZE)" : ") FROM STDIN (FORMAT BINARY)");
@@ -323,7 +346,8 @@ public sealed partial class NpgsqlBulkOperationExecutor
       NpgsqlTempTableBulkInsertOptions options,
       INpgsqlBulkOperationContextFactory bulkOperationContextFactory,
       Func<IQueryable<TEntity>, IQueryable<T>> projection,
-      CancellationToken cancellationToken)
+      CancellationToken cancellationToken,
+      string? rowNumberColumnName = null)
       where TEntity : class
    {
       var type = typeof(TEntity);
@@ -341,9 +365,12 @@ public sealed partial class NpgsqlBulkOperationExecutor
 
       try
       {
+         if (rowNumberColumnName is { Length: > 0 })
+            await AddRowNumberColumnAsync(tempTableReference.Name, rowNumberColumnName, cancellationToken);
+
          var bulkInsertOptions = options.GetBulkInsertOptions();
          // The user options may carry a TableNameProvider. It is never applied to the temp table.
-         var numberOfInsertedRows = await BulkInsertAsync(entityType, entitiesOrValues, IBulkOperationTableNameProvider.ForRootEntity(tempTableReference.Name), bulkInsertOptions, bulkOperationContextFactory, cancellationToken).ConfigureAwait(false);
+         var numberOfInsertedRows = await BulkInsertAsync(entityType, entitiesOrValues, IBulkOperationTableNameProvider.ForRootEntity(tempTableReference.Name), bulkInsertOptions, bulkOperationContextFactory, cancellationToken, rowNumberColumnName).ConfigureAwait(false);
 
          if (options.MomentOfPrimaryKeyCreation == MomentOfNpgsqlPrimaryKeyCreation.AfterBulkInsert)
          {
@@ -372,6 +399,12 @@ public sealed partial class NpgsqlBulkOperationExecutor
          await tempTableReference.DisposeAsync().ConfigureAwait(false);
          throw;
       }
+   }
+
+   private Task AddRowNumberColumnAsync(string tableName, string rowNumberColumnName, CancellationToken cancellationToken)
+   {
+      var sql = $"ALTER TABLE {_sqlGenerationHelper.DelimitIdentifier(tableName)} ADD COLUMN IF NOT EXISTS {_sqlGenerationHelper.DelimitIdentifier(rowNumberColumnName)} integer NULL;";
+      return BulkOperationsSqlExecutor.ExecuteNonQueryAsync(_ctx.Database, sql, cancellationToken);
    }
 
    /// <inheritdoc />
@@ -516,7 +549,7 @@ public sealed partial class NpgsqlBulkOperationExecutor
       if (options is not NpgsqlBulkUpdateOptions npgsqlOptions)
          npgsqlOptions = new NpgsqlBulkUpdateOptions(options);
 
-      return await BulkUpdateAsync(entities, npgsqlOptions, null, ExecuteStatementAsync, cancellationToken);
+      return await BulkUpdateAsync(entities, npgsqlOptions, null, null, ExecuteStatementAsync, cancellationToken);
    }
 
    private Task<int> ExecuteStatementAsync(string statement, CancellationToken cancellationToken)
@@ -528,6 +561,7 @@ public sealed partial class NpgsqlBulkOperationExecutor
       IEnumerable<T> entities,
       NpgsqlBulkUpdateOptions options,
       IReadOnlyList<string>? returningColumns,
+      string? rowNumberColumnName,
       Func<string, CancellationToken, Task<TResult>> executeAsync,
       CancellationToken cancellationToken)
       where T : class
@@ -541,9 +575,9 @@ public sealed partial class NpgsqlBulkOperationExecutor
       var tableName = options.TableNameProvider.GetValidTableName(entityType);
 
       var tempTableOptions = options.GetTempTableBulkInsertOptions();
-      await using var tempTable = await BulkInsertIntoTempTableAsync(entities, tempTableOptions, cancellationToken);
+      await using var tempTable = await BulkInsertIntoTempTableAsync<T, T>(entities, tempTableOptions, NpgsqlBulkOperationContextFactoryForEntities.Instance, static query => query, cancellationToken, rowNumberColumnName);
 
-      var updateStatement = CreateUpdateCommand(entityType, tableName.Schema, tableName.Name, tempTable.Name, propertiesForUpdate, options.KeyProperties.DetermineKeyProperties(entityType), returningColumns);
+      var updateStatement = CreateUpdateCommand(entityType, tableName.Schema, tableName.Name, tempTable.Name, propertiesForUpdate, options.KeyProperties.DetermineKeyProperties(entityType), returningColumns, rowNumberColumnName);
 
       return await executeAsync(updateStatement, cancellationToken);
    }
@@ -561,13 +595,14 @@ public sealed partial class NpgsqlBulkOperationExecutor
       if (options is not NpgsqlBulkInsertOrUpdateOptions npgsqlOptions)
          npgsqlOptions = new NpgsqlBulkInsertOrUpdateOptions(options);
 
-      return await BulkInsertOrUpdateAsync(entities, npgsqlOptions, null, ExecuteStatementAsync, cancellationToken);
+      return await BulkInsertOrUpdateAsync(entities, npgsqlOptions, null, null, ExecuteStatementAsync, cancellationToken);
    }
 
    private async Task<TResult> BulkInsertOrUpdateAsync<T, TResult>(
       IEnumerable<T> entities,
       NpgsqlBulkInsertOrUpdateOptions options,
       IReadOnlyList<string>? returningColumns,
+      string? rowNumberColumnName,
       Func<string, CancellationToken, Task<TResult>> executeAsync,
       CancellationToken cancellationToken)
       where T : class
@@ -582,10 +617,10 @@ public sealed partial class NpgsqlBulkOperationExecutor
       var tableName = options.TableNameProvider.GetValidTableName(entityType);
 
       var tempTableOptions = options.GetTempTableBulkInsertOptions();
-      await using var tempTable = await BulkInsertIntoTempTableAsync(entities, tempTableOptions, cancellationToken);
+      await using var tempTable = await BulkInsertIntoTempTableAsync<T, T>(entities, tempTableOptions, NpgsqlBulkOperationContextFactoryForEntities.Instance, static query => query, cancellationToken, rowNumberColumnName);
 
       var keyProperties = options.KeyProperties.DetermineKeyProperties(entityType);
-      var upsertStatement = CreateInsertOrUpdateCommand(entityType, tableName.Schema, tableName.Name, tempTable.Name, propertiesForInsert, propertiesForUpdate, keyProperties, options.ConflictDoNothing, returningColumns);
+      var upsertStatement = CreateInsertOrUpdateCommand(entityType, tableName.Schema, tableName.Name, tempTable.Name, propertiesForInsert, propertiesForUpdate, keyProperties, options.ConflictDoNothing, returningColumns, rowNumberColumnName);
 
       return await executeAsync(upsertStatement, cancellationToken);
    }
@@ -597,7 +632,8 @@ public sealed partial class NpgsqlBulkOperationExecutor
       string sourceTempTableName,
       IReadOnlyList<PropertyWithNavigations> propertiesToUpdate,
       IReadOnlyList<IProperty> keyProperties,
-      IReadOnlyList<string>? returningColumns)
+      IReadOnlyList<string>? returningColumns,
+      string? rowNumberColumnName)
    {
       var sb = _stringBuilderPool.Get();
 
@@ -653,7 +689,10 @@ public sealed partial class NpgsqlBulkOperationExecutor
          }
 
          // The source temp table has the same columns, so the columns of the target are qualified.
-         AppendReturning(sb, returningColumns, "d.");
+         var rowNumberExpression = rowNumberColumnName is { Length: > 0 }
+                                      ? $"s.{_sqlGenerationHelper.DelimitIdentifier(rowNumberColumnName)}"
+                                      : null;
+         AppendReturning(sb, returningColumns, "d.", rowNumberExpression);
 
          sb.Append(_sqlGenerationHelper.StatementTerminator);
 
@@ -665,7 +704,7 @@ public sealed partial class NpgsqlBulkOperationExecutor
       }
    }
 
-   private void AppendReturning(StringBuilder sb, IReadOnlyList<string>? returningColumns, string qualifier)
+   private void AppendReturning(StringBuilder sb, IReadOnlyList<string>? returningColumns, string qualifier, string? rowNumberExpression = null)
    {
       if (returningColumns is null)
          return;
@@ -679,6 +718,9 @@ public sealed partial class NpgsqlBulkOperationExecutor
 
          sb.Append(qualifier).Append(_sqlGenerationHelper.DelimitIdentifier(returningColumns[i]));
       }
+
+      if (rowNumberExpression is not null)
+         sb.Append(", ").Append(rowNumberExpression);
    }
 
    /// <summary>
@@ -742,7 +784,8 @@ public sealed partial class NpgsqlBulkOperationExecutor
       IReadOnlyList<PropertyWithNavigations> propertiesToUpdate,
       IReadOnlyList<IProperty> keyProperties,
       bool conflictDoNothing,
-      IReadOnlyList<string>? returningColumns)
+      IReadOnlyList<string>? returningColumns,
+      string? rowNumberColumnName)
    {
       var sb = _stringBuilderPool.Get();
 
@@ -750,6 +793,26 @@ public sealed partial class NpgsqlBulkOperationExecutor
       {
          var storeObject = StoreObjectIdentifier.Create(entityType, StoreObjectType.Table)
                            ?? throw new Exception($"Could not create StoreObjectIdentifier for table '{entityType.Name}'.");
+
+         if (rowNumberColumnName is { Length: > 0 })
+         {
+            sb.Append("WITH ")
+              .Append(_sqlGenerationHelper.DelimitIdentifier("__ThinktectureBulkOperationOutput"))
+              .Append(" (");
+
+            for (var i = 0; i < returningColumns!.Count; i++)
+            {
+               if (i > 0)
+                  sb.Append(", ");
+
+               sb.Append(_sqlGenerationHelper.DelimitIdentifier($"r{i}"));
+            }
+
+            for (var i = 0; i < keyProperties.Count; i++)
+               sb.Append(", ").Append(_sqlGenerationHelper.DelimitIdentifier($"k{i}"));
+
+            sb.AppendLine(") AS (");
+         }
 
          // INSERT INTO "TargetTable" ("Col1", "Col2", "Key1")
          sb.Append("INSERT INTO ")
@@ -828,7 +891,50 @@ public sealed partial class NpgsqlBulkOperationExecutor
             }
          }
 
-         AppendReturning(sb, returningColumns, string.Empty);
+         if (rowNumberColumnName is { Length: > 0 })
+         {
+            AppendReturning(sb, returningColumns, string.Empty);
+
+            foreach (var keyProperty in keyProperties)
+            {
+               var keyColumn = keyProperty.GetColumnName(storeObject)
+                               ?? throw new Exception($"Could not get column name for property '{keyProperty.Name}' on table '{keyProperty.DeclaringType.Name}'.");
+               sb.Append(", ").Append(_sqlGenerationHelper.DelimitIdentifier(keyColumn));
+            }
+
+            sb.AppendLine(")");
+            sb.Append("SELECT ");
+
+            for (var i = 0; i < returningColumns!.Count; i++)
+            {
+               if (i > 0)
+                  sb.Append(", ");
+
+               sb.Append("o.").Append(_sqlGenerationHelper.DelimitIdentifier($"r{i}"));
+            }
+
+            sb.Append(", s.").Append(_sqlGenerationHelper.DelimitIdentifier(rowNumberColumnName))
+              .Append(" FROM ")
+              .Append(_sqlGenerationHelper.DelimitIdentifier("__ThinktectureBulkOperationOutput"))
+              .Append(" AS o INNER JOIN ")
+              .Append(_sqlGenerationHelper.DelimitIdentifier(sourceTempTableName))
+              .Append(" AS s ON ");
+
+            for (var i = 0; i < keyProperties.Count; i++)
+            {
+               if (i > 0)
+                  sb.Append(" AND ");
+
+               var keyColumn = keyProperties[i].GetColumnName(storeObject)
+                               ?? throw new Exception($"Could not get column name for property '{keyProperties[i].Name}' on table '{keyProperties[i].DeclaringType.Name}'.");
+               sb.Append("o.").Append(_sqlGenerationHelper.DelimitIdentifier($"k{i}"))
+                 .Append(" IS NOT DISTINCT FROM s.").Append(_sqlGenerationHelper.DelimitIdentifier(keyColumn));
+            }
+         }
+         else
+         {
+            AppendReturning(sb, returningColumns, string.Empty);
+         }
 
          sb.Append(_sqlGenerationHelper.StatementTerminator);
 

@@ -10,7 +10,7 @@ internal abstract class SqliteReturning
 {
    public abstract IReadOnlyList<string> ColumnNames { get; }
 
-   public abstract void Read(DbDataReader reader);
+   public abstract void Read(DbDataReader reader, int rowNumber);
 }
 
 internal sealed class SqliteReturning<T, TResult> : SqliteReturning
@@ -27,8 +27,8 @@ internal sealed class SqliteReturning<T, TResult> : SqliteReturning
       _projection = projection;
    }
 
-   public override void Read(DbDataReader reader)
+   public override void Read(DbDataReader reader, int rowNumber)
    {
-      Results.Add(_projection.Read(reader));
+      Results.Add(_projection.Read(reader, rowNumber));
    }
 }
